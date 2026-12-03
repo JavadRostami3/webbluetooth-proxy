@@ -11,7 +11,7 @@ let deviceMap = {}
 
 modalBtn.addEventListener('click', function() {
   if (client && client.connected) {
-    modalBtn.enabled = false;
+    modalBtn.disabled = true;
     client.end(false, () => {
       modalBtn.enabled = true;
       modalBtn.value = 'Connect';
@@ -31,7 +31,7 @@ document.getElementById('anonymous').addEventListener('change', e => {
 
 connectForm.addEventListener('submit', e => {
   e.preventDefault();
-  let opts = new FormData(connectForm[0].form);
+  let opts = new FormData(connectForm);
   let url = document.getElementById('broker-url').value;
   client = mqtt.connect(url, {username: opts.get('username'), password: opts.get('password')});
   modalBtn.enabled = false;
@@ -50,6 +50,7 @@ connectForm.addEventListener('submit', e => {
     console.log(e);
     let error = document.querySelector('.error');
     error.textContent = e.message;
+    modalBtn.disabled = false;
   });
 });
 
@@ -57,17 +58,21 @@ cancelBtn.addEventListener('click', function() {
   document.getElementById('connect-dialog').close();
 });
 
-function onMessage(topic, message) {
+function onMessage(topic, message, packet) {
+  // Never replay a retained command to a physical device.
+  if (packet && packet.retain) return;
   // message is Buffer
   let deviceUri, serviceUUID, characteristicUUID, action;
   [deviceUri, serviceUUID, characteristicUUID, action] = topic.split('/');
   let device = deviceMap[deviceUri];
-  if (!device.gatt.connected)
+  if (!device || !device.gatt.connected)
     return;
   device.gatt.getPrimaryService(serviceUUID)
   .then(service => service.getCharacteristic(characteristicUUID))
   .then(characteristic => {
     if (action == 'Set') {
+      if (characteristic.properties.write && characteristic.writeValueWithResponse) return characteristic.writeValueWithResponse(message);
+      if (characteristic.properties.writeWithoutResponse && characteristic.writeValueWithoutResponse) return characteristic.writeValueWithoutResponse(message);
       return characteristic.writeValue(message);
     }
     else if (action == 'Get')
@@ -111,7 +116,7 @@ function createDeviceElement(characteristics){
       cLi.appendChild(label);
 
       input = Object.assign(document.createElement("input"),{
-        type:'checkbox', checked:characteristic.properties.write, disabled:true});
+        type:'checkbox', checked:characteristic.properties.write || characteristic.properties.writeWithoutResponse, disabled:true});
       label = Object.assign(document.createElement("label"), {className:'label-inline'});
       label.appendChild(input);
       label.appendChild(document.createTextNode("write"));
@@ -131,15 +136,18 @@ function createDeviceElement(characteristics){
   return sUl;
 }
 
-bleBtn.addEventListener('pointerup', function(event) {
+bleBtn.addEventListener('click', function(event) {
+  if (!navigator.bluetooth || !navigator.bluetooth.requestDevice) {
+    alert('Web Bluetooth is unavailable. Open this HTTPS page in Bluefy and allow Bluetooth access.');
+    return;
+  }
   navigator.bluetooth.requestDevice({
-    filters: [{ services: ['ef680100-9b35-4933-9b10-52ffa9740042'] }],
-    //acceptAllDevices: true,
+    acceptAllDevices: true,
     optionalServices: [
-      'ef680200-9b35-4933-9b10-52ffa9740042',
-      'ef680300-9b35-4933-9b10-52ffa9740042',
-      'ef680400-9b35-4933-9b10-52ffa9740042',
-      'ef680500-9b35-4933-9b10-52ffa9740042'
+      '0000180a-0000-1000-8000-00805f9b34fb',
+      '0000180f-0000-1000-8000-00805f9b34fb',
+      '00000001-0000-1000-8000-00805f9b34fb',
+      '6e400001-b5a3-f393-e0a9-e50e24dcca9d'
     ]
   }).then(device => {
     console.log(device);
@@ -192,6 +200,8 @@ bleBtn.addEventListener('pointerup', function(event) {
           connectBtn.disabled = false;
         }).catch(error => {
           errors.appendChild(document.createTextNode(error));
+          connectBtn.checked = false;
+          connectBtn.disabled = false;
         });
       } else {
         device.gatt.disconnect();
@@ -203,7 +213,7 @@ bleBtn.addEventListener('pointerup', function(event) {
         connectBtn.disabled = false;
       }
     };
-  }); 
+  }).catch(error => { console.error(error); alert('BLE pairing failed: ' + error.message); });
 });
 
 function getCharacteristics(device){
