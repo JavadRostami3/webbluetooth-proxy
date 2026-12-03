@@ -27,10 +27,13 @@ function subscribeDevice(id) {
   const subscription = {};
   subscriptions.set(id, subscription);
   const readTopic = id + '/+/+/Get';
-  connection.subscribe([readTopic, id + '/+/+/Set'], (error, grants) => {
+  connection.subscribe([readTopic, id + '/+/+/Set'], (error, grants, packet) => {
     if (connection !== client || subscriptions.get(id) !== subscription) return;
     diagnostic(id, error ? 'Subscribe failed: ' + error.message : 'MQTT subscription: ' + JSON.stringify(grants));
-    if (!grants?.some(grant => grant.topic === readTopic && grant.qos === 0)) {
+    // MQTT.js returns the broker's reason codes in the packet if any topic was denied.
+    const readGranted = error ? packet?.granted?.[0] === 0 :
+      grants?.some(grant => grant.topic === readTopic && grant.qos === 0);
+    if (!readGranted) {
       diagnostic(id, 'MQTT Get subscription was not granted: ' + readTopic);
       return;
     }
