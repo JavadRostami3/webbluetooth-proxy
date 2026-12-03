@@ -8,12 +8,36 @@ Buffer = Buffer.Buffer;
 let client = undefined;
 
 let deviceMap = {}
+const gattCache = {};
+const diagnosticPanel = document.createElement('pre');
+diagnosticPanel.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;margin:1em 0;padding:1em;background:#f1f1f1;color:#222';
+diagnosticPanel.textContent = 'T55 diagnostics v2: ready';
+deviceGrid.parentNode.insertBefore(diagnosticPanel, deviceGrid);
+function diagnostic(id, message) {
+  const line = String(message);
+  diagnosticPanel.textContent = (diagnosticPanel.textContent + '\n' + line).slice(-5000);
+  if (client && client.connected && id) client.publish(id + '/diagnostic', line);
+}
+function subscribeDevice(id) {
+  client.subscribe([id + '/+/+/Get', id + '/+/+/Set'], (error, grants) => {
+    diagnostic(id, error ? 'Subscribe failed: ' + error.message : 'MQTT subscription: ' + JSON.stringify(grants));
+  });
+}
+function normalizeUuid(uuid) {
+  const v = String(uuid).toLowerCase();
+  return /^[0-9a-f]{4}$/.test(v) ? '0000' + v + '-0000-1000-8000-00805f9b34fb' : v;
+}
+function bytes(value) {
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  throw new Error('Unsupported GATT value type');
+}
 
 modalBtn.addEventListener('click', function() {
   if (client && client.connected) {
     modalBtn.disabled = true;
     client.end(false, () => {
-      modalBtn.enabled = true;
+      modalBtn.disabled = false;
       modalBtn.value = 'Connect';
     });
   }
@@ -34,7 +58,7 @@ connectForm.addEventListener('submit', e => {
   let opts = new FormData(connectForm);
   let url = document.getElementById('broker-url').value;
   client = mqtt.connect(url, {username: opts.get('username'), password: opts.get('password')});
-  modalBtn.enabled = false;
+  modalBtn.disabled = true;
   client.on('connect', () => {
     console.log('Connected to MQTT server!')
     document.getElementById('connect-dialog').close();
@@ -42,7 +66,7 @@ connectForm.addEventListener('submit', e => {
     modalBtn.value = 'Disconnect';
     for (var deviceUri in deviceMap) {
       const topic = deviceUri+'/+/+'
-      client.subscribe([`${topic}/Get`, `${topic}/Set`])
+      subscribeDevice(deviceUri)
     }
   });
   client.on('message', onMessage);
@@ -65,10 +89,14 @@ function onMessage(topic, message, packet) {
   let deviceUri, serviceUUID, characteristicUUID, action;
   [deviceUri, serviceUUID, characteristicUUID, action] = topic.split('/');
   let device = deviceMap[deviceUri];
-  if (!device || !device.gatt.connected)
+  if (!['Get', 'Set'].includes(action)) return;
+  diagnostic(deviceUri, 'Received ' + action + ' ' + characteristicUUID);
+  if (!device || !device.gatt.connected) {
+    diagnostic(deviceUri, 'BLE device is not connected');
     return;
-  device.gatt.getPrimaryService(serviceUUID)
-  .then(service => service.getCharacteristic(characteristicUUID))
+  }
+  const cached = gattCache[deviceUri] && gattCache[deviceUri][normalizeUuid(serviceUUID) + '/' + normalizeUuid(characteristicUUID)];
+  Promise.resolve().then(() => cached || device.gatt.getPrimaryService(serviceUUID).then(service => service.getCharacteristic(characteristicUUID)))
   .then(characteristic => {
     if (action == 'Set') {
       if (characteristic.properties.write && characteristic.writeValueWithResponse) return characteristic.writeValueWithResponse(message);
@@ -77,11 +105,13 @@ function onMessage(topic, message, packet) {
     }
     else if (action == 'Get')
       return characteristic.readValue().then(value => {
+        const data = bytes(value);
+        diagnostic(deviceUri, 'Read OK: ' + data.length + ' bytes; hex=' + Array.from(data, b => b.toString(16).padStart(2, '0')).join(' '));
         if (client.connected)
-          client.publish(`${deviceUri}/${serviceUUID}/${characteristicUUID}`, Buffer.from(value.buffer));
+          client.publish(`${deviceUri}/${serviceUUID}/${characteristicUUID}`, Buffer.from(data));
       })
   })
-  .catch(error => { console.log(error); });
+  .catch(error => { console.error(error); diagnostic(deviceUri, action + ' failed: ' + (error.message || String(error))); });
 }
 
 function createSwitch(root){
@@ -96,7 +126,7 @@ function createSwitch(root){
   return input
 }
 
-function createDeviceElement(characteristics){
+function createDeviceElement(characteristics, deviceUri){
   let sUl = document.createElement("UL");
   for (var service in characteristics) {
     let sLi = document.createElement("LI");
@@ -130,6 +160,20 @@ function createDeviceElement(characteristics){
       label.appendChild(document.createTextNode("notify"));
       cLi.appendChild(label);
 
+      if (characteristic.properties.read) {
+        const readButton = document.createElement('button');
+        readButton.type = 'button';
+        readButton.textContent = 'Read now';
+        readButton.onclick = async event => {
+          event.stopPropagation();
+          try {
+            const data = bytes(await characteristic.readValue());
+            diagnostic(deviceUri, 'Local read OK ' + characteristic.uuid + ': ' + Array.from(data, b => b.toString(16).padStart(2,'0')).join(' '));
+            if (client && client.connected) client.publish(deviceUri + '/' + normalizeUuid(service) + '/' + normalizeUuid(characteristic.uuid), Buffer.from(data));
+          } catch (error) { diagnostic(deviceUri, 'Local read failed: ' + (error.message || String(error))); }
+        };
+        cLi.appendChild(readButton);
+      }
       cUl.appendChild(cLi);
     });
   }
@@ -187,15 +231,22 @@ bleBtn.addEventListener('click', function(event) {
       let topic = deviceUri+'/+/+'
       if (connectBtn.checked) {
         device.gatt.connect().then(server => {
-          getCharacteristics(device).then(characteristics => {
-            serviceRow.appendChild(createDeviceElement(characteristics));
+          getCharacteristics(device, server).then(characteristics => {
+            gattCache[deviceUri] = {};
+            Object.entries(characteristics).forEach(([uuid, chars]) => chars.forEach(ch => {
+              gattCache[deviceUri][normalizeUuid(uuid) + '/' + normalizeUuid(ch.uuid)] = ch;
+            }));
+            serviceRow.textContent = '';
+            serviceRow.appendChild(createDeviceElement(characteristics, deviceUri));
+            diagnostic(deviceUri, 'GATT discovered: ' + Object.keys(characteristics).join(', '));
           }).catch(error => {
             errors.appendChild(document.createTextNode(error));
+            diagnostic(deviceUri, 'Discovery failed: ' + (error.message || String(error)));
           });
           deviceRow.classList.add("connected");
           if (client && client.connected) {
             client.publish(deviceUri + '/connected', "true");
-            client.subscribe([`${topic}/Get`, `${topic}/Set`])
+            subscribeDevice(deviceUri)
           }
           connectBtn.disabled = false;
         }).catch(error => {
@@ -205,6 +256,7 @@ bleBtn.addEventListener('click', function(event) {
         });
       } else {
         device.gatt.disconnect();
+        delete gattCache[deviceUri];
         deviceRow.classList.remove("connected");
         if (client && client.connected) {
           client.publish(deviceUri + '/connected', "false");
@@ -216,12 +268,10 @@ bleBtn.addEventListener('click', function(event) {
   }).catch(error => { console.error(error); alert('BLE pairing failed: ' + error.message); });
 });
 
-function getCharacteristics(device){
+function getCharacteristics(device, server){
   var supportedCharacteristics = {}
   return new Promise((resolve, reject) => {
-    device.gatt.connect().then(server => {
-      return server.getPrimaryServices();
-    }).then(services => {
+    Promise.resolve(server).then(server => server.getPrimaryServices()).then(services => {
       let queue = Promise.resolve();
       services.forEach(service => {
         queue = queue.then(_ => service.getCharacteristics().then(characteristics => {
